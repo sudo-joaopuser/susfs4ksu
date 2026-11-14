@@ -2507,21 +2507,80 @@ index 8e40b0941..629658620 100644
  	audit_log_format(ab, " tclass=%s", tclass);
  
 diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
-index 68d1f244e..7015e8058 100644
+index 68d1f244e..d5abecf05 100644
 --- a/security/selinux/hooks.c
 +++ b/security/selinux/hooks.c
-@@ -107,6 +107,10 @@
+@@ -107,6 +107,11 @@
  #define SELINUX_INODE_INIT_XATTRS 1
  
  struct selinux_state selinux_state;
 +#ifdef CONFIG_KSU_SUSFS
 +extern bool ksu_selinux_hide_running __read_mostly;
 +extern int susfs_security_context_to_sid(const char *scontext, u32 scontext_len, u32 *sid, gfp_t gfp);
++extern int susfs_security_context_to_sid_force(const char *scontext, u32 scontext_len, u32 *sid);
 +#endif // #ifdef CONFIG_KSU_SUSFS
  
  /* SECMARK reference count */
  static atomic_t selinux_secmark_refcount = ATOMIC_INIT(0);
-@@ -6513,6 +6517,152 @@ static int selinux_setprocattr(const char *name, void *value, size_t size)
+@@ -3213,8 +3218,18 @@ static int selinux_inode_setxattr(struct mnt_idmap *idmap,
+ 	if (rc)
+ 		return rc;
+ 
++#ifdef CONFIG_KSU_SUSFS
++	if ((likely(current_uid().val >= 10000 && ksu_selinux_hide_running))) {
++		rc = susfs_security_context_to_sid(value, size, &newsid,
++				     GFP_KERNEL);
++		goto bypass_orig_flow1;
++	}
++#endif // #ifdef CONFIG_KSU_SUSFS
+ 	rc = security_context_to_sid(value, size, &newsid,
+ 				     GFP_KERNEL);
++#ifdef CONFIG_KSU_SUSFS
++bypass_orig_flow1:
++#endif // #ifdef CONFIG_KSU_SUSFS
+ 	if (rc == -EINVAL) {
+ 		if (!has_cap_mac_admin(true)) {
+ 			struct audit_buffer *ab;
+@@ -3242,9 +3257,19 @@ static int selinux_inode_setxattr(struct mnt_idmap *idmap,
+ 
+ 			return rc;
+ 		}
++#ifdef CONFIG_KSU_SUSFS
++		if ((likely(current_uid().val >= 10000 && ksu_selinux_hide_running))) {
++			rc = susfs_security_context_to_sid_force(value,
++							size, &newsid);
++			goto bypass_orig_flow2;
++		}
++#endif // #ifdef CONFIG_KSU_SUSFS
+ 		rc = security_context_to_sid_force(value,
+ 						   size, &newsid);
+ 	}
++#ifdef CONFIG_KSU_SUSFS
++bypass_orig_flow2:
++#endif // #ifdef CONFIG_KSU_SUSFS
+ 	if (rc)
+ 		return rc;
+ 
+@@ -3307,8 +3332,18 @@ static void selinux_inode_post_setxattr(struct dentry *dentry, const char *name,
+ 		return;
+ 	}
+ 
++#ifdef CONFIG_KSU_SUSFS
++		if ((likely(current_uid().val >= 10000 && ksu_selinux_hide_running))) {
++			rc = susfs_security_context_to_sid_force(value, size,
++					   &newsid);
++			goto bypass_orig_flow;
++		}
++#endif // #ifdef CONFIG_KSU_SUSFS
+ 	rc = security_context_to_sid_force(value, size,
+ 					   &newsid);
++#ifdef CONFIG_KSU_SUSFS
++bypass_orig_flow:
++#endif // #ifdef CONFIG_KSU_SUSFS
+ 	if (rc) {
+ 		pr_err("SELinux:  unable to map context to SID"
+ 		       "for (%s, %lu), rc=%d\n",
+@@ -6513,6 +6548,152 @@ static int selinux_setprocattr(const char *name, void *value, size_t size)
  	return error;
  }
  
@@ -2674,7 +2733,7 @@ index 68d1f244e..7015e8058 100644
  static int selinux_ismaclabel(const char *name)
  {
  	return (strcmp(name, XATTR_SELINUX_SUFFIX) == 0);
-@@ -7138,8 +7288,11 @@ static struct security_hook_list selinux_hooks[] __ro_after_init = {
+@@ -7138,8 +7319,11 @@ static struct security_hook_list selinux_hooks[] __ro_after_init = {
  	LSM_HOOK_INIT(d_instantiate, selinux_d_instantiate),
  
  	LSM_HOOK_INIT(getprocattr, selinux_getprocattr),
@@ -2881,7 +2940,7 @@ index b8c263457..f199e8faf 100644
  {
  	char *scon = NULL, *tcon = NULL;
 diff --git a/security/selinux/ss/services.c b/security/selinux/ss/services.c
-index e5d143145..db7828ac1 100644
+index e5d143145..3a1b815a5 100644
 --- a/security/selinux/ss/services.c
 +++ b/security/selinux/ss/services.c
 @@ -70,6 +70,13 @@
@@ -2941,7 +3000,7 @@ index e5d143145..db7828ac1 100644
  	seqno = newpolicy->latest_granting;
  
  	/* Install the new policy */
-@@ -4008,3 +4037,231 @@ int security_read_state_kernel(void **data, size_t *len)
+@@ -4008,3 +4037,245 @@ int security_read_state_kernel(void **data, size_t *len)
  	}
  	return err;
  }
@@ -3117,6 +3176,20 @@ index e5d143145..db7828ac1 100644
 +{
 +	return susfs_security_context_to_sid(scontext, strlen(scontext),
 +				       sid, gfp);
++}
++
++int susfs_security_context_to_sid_default(const char *scontext, u32 scontext_len,
++				    u32 *sid, u32 def_sid, gfp_t gfp_flags)
++{
++	return susfs_security_context_to_sid_core(scontext, scontext_len,
++					    sid, def_sid, gfp_flags, 1);
++}
++
++int susfs_security_context_to_sid_force(const char *scontext, u32 scontext_len,
++				  u32 *sid)
++{
++	return susfs_security_context_to_sid_core(scontext, scontext_len,
++					    sid, SECSID_NULL, GFP_KERNEL, 1);
 +}
 +
 +void susfs_security_compute_av_user(u32 ssid,
